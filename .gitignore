@@ -1,0 +1,14 @@
+# Xcode user data
+xcuserdata/
+*.xcuserstate
+
+# Build products
+DerivedData/
+build/
+Products/
+
+# CocoaPods dependencies (keep Podfile + Podfile.lock)
+Pods/
+
+# macOS
+.DS_Store

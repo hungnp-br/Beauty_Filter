@@ -1,0 +1,424 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		029FD1208D464779B542D9BC /* face_landmarker.task in Resources */ = {isa = PBXBuildFile; fileRef = 2FE4F4E7ECC64ECDA5AFCDE0 /* face_landmarker.task */; };
+		71F4B42B8921451EB7DD6FC8 /* README_MODEL.txt in Resources */ = {isa = PBXBuildFile; fileRef = DAEE5B167911460585F80DF5 /* README_MODEL.txt */; };
+		82E31CDD5BC542CC8F26ED45 /* MediaPipeFaceLandmarkDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F15501D0B5D4C2B91078A65 /* MediaPipeFaceLandmarkDetector.swift */; };
+		A017B493C43E4B64991E5D2A /* FaceLandmarkModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 775E14BE1F4A4972B5B5726C /* FaceLandmarkModels.swift */; };
+		B0198E9F0C4C40498235E5C2 /* MediaPipeFaceMeshGroups.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC003CD77D10426FA05D3729 /* MediaPipeFaceMeshGroups.swift */; };
+		B7228BBFE2B14814A36C5111 /* FaceLandmarksDots_MediaPipeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F88F25F4C7DC406C918F2A15 /* FaceLandmarksDots_MediaPipeApp.swift */; };
+		B7C86BF264D544FA8711A55C /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 958096400E7A4B49A5B0D2B4 /* ContentView.swift */; };
+		BE63692DA85980C8370B5C84 /* Pods_FaceLandmarksDots_MediaPipe.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3340168E6F7EAED4D60B1824 /* Pods_FaceLandmarksDots_MediaPipe.framework */; };
+		E93B2D8788D4421386EF28E8 /* LandmarkRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ED168EC9451421BA5EC76BC /* LandmarkRenderer.swift */; };
+		EB9A9C1F4BB44A2B828321BD /* CameraViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECA879848B9A45089352B5CE /* CameraViewModel.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		1F15501D0B5D4C2B91078A65 /* MediaPipeFaceLandmarkDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipeFaceLandmarkDetector.swift; sourceTree = "<group>"; };
+		2FE4F4E7ECC64ECDA5AFCDE0 /* face_landmarker.task */ = {isa = PBXFileReference; lastKnownFileType = file; path = face_landmarker.task; sourceTree = "<group>"; };
+		3340168E6F7EAED4D60B1824 /* Pods_FaceLandmarksDots_MediaPipe.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_FaceLandmarksDots_MediaPipe.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		775E14BE1F4A4972B5B5726C /* FaceLandmarkModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceLandmarkModels.swift; sourceTree = "<group>"; };
+		7ED168EC9451421BA5EC76BC /* LandmarkRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LandmarkRenderer.swift; sourceTree = "<group>"; };
+		808CC86A10792362F2E7FC04 /* Pods-FaceLandmarksDots_MediaPipe.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-FaceLandmarksDots_MediaPipe.debug.xcconfig"; path = "Target Support Files/Pods-FaceLandmarksDots_MediaPipe/Pods-FaceLandmarksDots_MediaPipe.debug.xcconfig"; sourceTree = "<group>"; };
+		8A22BC5D24054DD3A64AC2B9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		958096400E7A4B49A5B0D2B4 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		CC003CD77D10426FA05D3729 /* MediaPipeFaceMeshGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPipeFaceMeshGroups.swift; sourceTree = "<group>"; };
+		D63044C1B468478B9540B32B /* FaceLandmarksDots_MediaPipe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FaceLandmarksDots_MediaPipe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		DAEE5B167911460585F80DF5 /* README_MODEL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = README_MODEL.txt; sourceTree = "<group>"; };
+		ECA879848B9A45089352B5CE /* CameraViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraViewModel.swift; sourceTree = "<group>"; };
+		F88F25F4C7DC406C918F2A15 /* FaceLandmarksDots_MediaPipeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FaceLandmarksDots_MediaPipeApp.swift; sourceTree = "<group>"; };
+		F9FBA6E1387CE9A76D3C591B /* Pods-FaceLandmarksDots_MediaPipe.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-FaceLandmarksDots_MediaPipe.release.xcconfig"; path = "Target Support Files/Pods-FaceLandmarksDots_MediaPipe/Pods-FaceLandmarksDots_MediaPipe.release.xcconfig"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		2B354411F23647C8B4CD8DB3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BE63692DA85980C8370B5C84 /* Pods_FaceLandmarksDots_MediaPipe.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		43191322A3934A119F41FB3E /* Detection */ = {
+			isa = PBXGroup;
+			children = (
+				775E14BE1F4A4972B5B5726C /* FaceLandmarkModels.swift */,
+				CC003CD77D10426FA05D3729 /* MediaPipeFaceMeshGroups.swift */,
+				1F15501D0B5D4C2B91078A65 /* MediaPipeFaceLandmarkDetector.swift */,
+			);
+			path = Detection;
+			sourceTree = "<group>";
+		};
+		4779CD4F357546D0BAC525D2 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				DAEE5B167911460585F80DF5 /* README_MODEL.txt */,
+				2FE4F4E7ECC64ECDA5AFCDE0 /* face_landmarker.task */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		685F927F6FBF490B80FE7E21 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D63044C1B468478B9540B32B /* FaceLandmarksDots_MediaPipe.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		848AC030D70341CD8FD562BE /* Rendering */ = {
+			isa = PBXGroup;
+			children = (
+				7ED168EC9451421BA5EC76BC /* LandmarkRenderer.swift */,
+			);
+			path = Rendering;
+			sourceTree = "<group>";
+		};
+		9EA7390822E7D332EDD6F250 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				3340168E6F7EAED4D60B1824 /* Pods_FaceLandmarksDots_MediaPipe.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		AF74C2F4ECB12D4B5D1BE565 /* Pods */ = {
+			isa = PBXGroup;
+			children = (
+				808CC86A10792362F2E7FC04 /* Pods-FaceLandmarksDots_MediaPipe.debug.xcconfig */,
+				F9FBA6E1387CE9A76D3C591B /* Pods-FaceLandmarksDots_MediaPipe.release.xcconfig */,
+			);
+			path = Pods;
+			sourceTree = "<group>";
+		};
+		B7662935922243C2AFE4DEFF = {
+			isa = PBXGroup;
+			children = (
+				F78B938D2885405EBC229F5F /* FaceLandmarksDots_MediaPipe */,
+				685F927F6FBF490B80FE7E21 /* Products */,
+				AF74C2F4ECB12D4B5D1BE565 /* Pods */,
+				9EA7390822E7D332EDD6F250 /* Frameworks */,
+			);
+			sourceTree = "<group>";
+		};
+		F7189E026EB04A41AC0F6CF4 /* Camera */ = {
+			isa = PBXGroup;
+			children = (
+				ECA879848B9A45089352B5CE /* CameraViewModel.swift */,
+			);
+			path = Camera;
+			sourceTree = "<group>";
+		};
+		F78B938D2885405EBC229F5F /* FaceLandmarksDots_MediaPipe */ = {
+			isa = PBXGroup;
+			children = (
+				F88F25F4C7DC406C918F2A15 /* FaceLandmarksDots_MediaPipeApp.swift */,
+				958096400E7A4B49A5B0D2B4 /* ContentView.swift */,
+				F7189E026EB04A41AC0F6CF4 /* Camera */,
+				43191322A3934A119F41FB3E /* Detection */,
+				848AC030D70341CD8FD562BE /* Rendering */,
+				4779CD4F357546D0BAC525D2 /* Resources */,
+				8A22BC5D24054DD3A64AC2B9 /* Info.plist */,
+			);
+			path = FaceLandmarksDots_MediaPipe;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		CAAC6FB676E94572B7D4D24D /* FaceLandmarksDots_MediaPipe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A79F1A7A57D94740AA5E6177 /* Build configuration list for PBXNativeTarget "FaceLandmarksDots_MediaPipe" */;
+			buildPhases = (
+				B4973CFE9DF0985302DEBE9B /* [CP] Check Pods Manifest.lock */,
+				17483F21D400451EA4D87AF3 /* Sources */,
+				2B354411F23647C8B4CD8DB3 /* Frameworks */,
+				6F72E0467806410982076245 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = FaceLandmarksDots_MediaPipe;
+			productName = FaceLandmarksDots_MediaPipe;
+			productReference = D63044C1B468478B9540B32B /* FaceLandmarksDots_MediaPipe.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		003C3C7EBFCA410596F67D93 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					CAAC6FB676E94572B7D4D24D = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = BD2500003FBE40BAA8B7892D /* Build configuration list for PBXProject "FaceLandmarksDots_MediaPipe" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = B7662935922243C2AFE4DEFF;
+			productRefGroup = 685F927F6FBF490B80FE7E21 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CAAC6FB676E94572B7D4D24D /* FaceLandmarksDots_MediaPipe */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6F72E0467806410982076245 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				71F4B42B8921451EB7DD6FC8 /* README_MODEL.txt in Resources */,
+				029FD1208D464779B542D9BC /* face_landmarker.task in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		B4973CFE9DF0985302DEBE9B /* [CP] Check Pods Manifest.lock */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${PODS_PODFILE_DIR_PATH}/Podfile.lock",
+				"${PODS_ROOT}/Manifest.lock",
+			);
+			name = "[CP] Check Pods Manifest.lock";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/Pods-FaceLandmarksDots_MediaPipe-checkManifestLockResult.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		17483F21D400451EA4D87AF3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B7228BBFE2B14814A36C5111 /* FaceLandmarksDots_MediaPipeApp.swift in Sources */,
+				B7C86BF264D544FA8711A55C /* ContentView.swift in Sources */,
+				EB9A9C1F4BB44A2B828321BD /* CameraViewModel.swift in Sources */,
+				A017B493C43E4B64991E5D2A /* FaceLandmarkModels.swift in Sources */,
+				B0198E9F0C4C40498235E5C2 /* MediaPipeFaceMeshGroups.swift in Sources */,
+				82E31CDD5BC542CC8F26ED45 /* MediaPipeFaceLandmarkDetector.swift in Sources */,
+				E93B2D8788D4421386EF28E8 /* LandmarkRenderer.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1845A67D4D004AC3889A8F7E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Debug;
+		};
+		31E4E26E54A2494CA0FA174A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 808CC86A10792362F2E7FC04 /* Pods-FaceLandmarksDots_MediaPipe.debug.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = TQUX3GK3BM;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FaceLandmarksDots_MediaPipe/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.hungnp.facelandmarksdots.mediapipe;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A49223AC52B448B68F8846CA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Release;
+		};
+		E58B643DE8A94689A23B0620 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F9FBA6E1387CE9A76D3C591B /* Pods-FaceLandmarksDots_MediaPipe.release.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = TQUX3GK3BM;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FaceLandmarksDots_MediaPipe/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.hungnp.facelandmarksdots.mediapipe;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A79F1A7A57D94740AA5E6177 /* Build configuration list for PBXNativeTarget "FaceLandmarksDots_MediaPipe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				31E4E26E54A2494CA0FA174A /* Debug */,
+				E58B643DE8A94689A23B0620 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BD2500003FBE40BAA8B7892D /* Build configuration list for PBXProject "FaceLandmarksDots_MediaPipe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1845A67D4D004AC3889A8F7E /* Debug */,
+				A49223AC52B448B68F8846CA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 003C3C7EBFCA410596F67D93 /* Project object */;
+}
