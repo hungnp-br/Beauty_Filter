@@ -11,6 +11,7 @@ final class CameraViewModel: NSObject, ObservableObject {
     @Published var showFeatureLines = true
     @Published var showFullMesh = false
     @Published var statusText = "Starting..."
+    @Published var renderPipeline: RenderPipelineCase = .currentCPU
 
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -19,6 +20,7 @@ final class CameraViewModel: NSObject, ObservableObject {
 
     private var detector: MediaPipeFaceLandmarkDetector?
     private let renderer = LandmarkRenderer()
+    private let gpuExperimentRenderer = LandmarkRendererGPUExperiment()
 
     private var configured = false
     private var running = false
@@ -27,6 +29,9 @@ final class CameraViewModel: NSObject, ObservableObject {
     private var lastStableFaces: [FaceLandmarkResult] = []
     private var lastStableFacesTime = CFAbsoluteTimeGetCurrent()
     private let faceHoldDuration: CFTimeInterval = 0.18
+    // PERF TUNE (easy revert)
+    private var lastRenderTime = CFAbsoluteTimeGetCurrent()
+    private let minRenderInterval: CFTimeInterval = 1.0 / 120
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -135,55 +140,74 @@ extension CameraViewModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        guard let detector else { return }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        autoreleasepool {
+            guard let detector else { return }
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        if connection.isVideoOrientationSupported {
-            connection.videoOrientation = .portrait
-        }
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
-        }
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
+            }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
 
-        // Keep detector and renderer using the same orientation. If the preview appears rotated on a device,
-        // change both values together. Do not use mirrored orientations: MediaPipe does not support them.
-        let mediaPipeOrientation: UIImage.Orientation = .up
-        let renderOrientation: CGImagePropertyOrientation = .downMirrored
+            // Keep detector and renderer using the same orientation. If the preview appears rotated on a device,
+            // change both values together. Do not use mirrored orientations: MediaPipe does not support them.
+            let mediaPipeOrientation: UIImage.Orientation = .up
+            let renderOrientation: CGImagePropertyOrientation = .downMirrored
 
-        let timestamp = timestampMilliseconds(from: sampleBuffer)
-        let faces = detector.detect(sampleBuffer: sampleBuffer,
-                                    orientation: mediaPipeOrientation,
-                                    timestampMilliseconds: timestamp)
+            let timestamp = timestampMilliseconds(from: sampleBuffer)
+            let faces = detector.detect(sampleBuffer: sampleBuffer,
+                                        orientation: mediaPipeOrientation,
+                                        timestampMilliseconds: timestamp)
 
-        let now = CFAbsoluteTimeGetCurrent()
-        let facesForRender: [FaceLandmarkResult]
-        if faces.isEmpty {
-            let shouldReuseLastFace = !lastStableFaces.isEmpty && (now - lastStableFacesTime) <= faceHoldDuration
-            facesForRender = shouldReuseLastFace ? lastStableFaces : []
-        } else {
-            lastStableFaces = faces
-            lastStableFacesTime = now
-            facesForRender = faces
-        }
+            let now = CFAbsoluteTimeGetCurrent()
+            let facesForRender: [FaceLandmarkResult]
+            if faces.isEmpty {
+                let shouldReuseLastFace = !lastStableFaces.isEmpty && (now - lastStableFacesTime) <= faceHoldDuration
+                facesForRender = shouldReuseLastFace ? lastStableFaces : []
+            } else {
+                lastStableFaces = faces
+                lastStableFacesTime = now
+                facesForRender = faces
+            }
 
-        let rendered = renderer.render(pixelBuffer: pixelBuffer,
-                                       orientation: renderOrientation,
-                                       faces: facesForRender,
-                                       dotSize: CGFloat(self.dotSize),
-                                       showBoundingBox: self.showBoundingBox,
-                                       showFeatureLines: self.showFeatureLines,
-                                       showFullMesh: self.showFullMesh)
+            // PERF TUNE (easy revert): render at ~30 FPS max.
+            guard (now - lastRenderTime) >= minRenderInterval else { return }
+            lastRenderTime = now
 
-        guard let rendered else { return }
+            let rendered: CGImage?
+            switch self.renderPipeline {
+            case .currentCPU:
+                rendered = renderer.render(pixelBuffer: pixelBuffer,
+                                           orientation: renderOrientation,
+                                           faces: facesForRender,
+                                           dotSize: CGFloat(self.dotSize),
+                                           showBoundingBox: self.showBoundingBox,
+                                           showFeatureLines: self.showFeatureLines,
+                                           showFullMesh: self.showFullMesh)
+            case .gpuExperiment:
+                rendered = gpuExperimentRenderer.render(pixelBuffer: pixelBuffer,
+                                                       orientation: renderOrientation,
+                                                       faces: facesForRender,
+                                                       dotSize: CGFloat(self.dotSize),
+                                                       showBoundingBox: self.showBoundingBox,
+                                                       showFeatureLines: self.showFeatureLines,
+                                                       showFullMesh: self.showFullMesh)
+            }
 
-        let shouldPublishStatus = now - lastPublishTime > 0.25
+            guard let rendered else { return }
 
-        DispatchQueue.main.async {
-            self.previewImage = rendered
-            if shouldPublishStatus {
-                self.lastPublishTime = now
-                self.statusText = facesForRender.isEmpty ? "No face" : "Faces: \(facesForRender.count)"
+            let shouldPublishStatus = now - lastPublishTime > 0.25
+
+            DispatchQueue.main.async {
+                self.previewImage = rendered
+                if shouldPublishStatus {
+                    self.lastPublishTime = now
+                    let faceText = facesForRender.isEmpty ? "No face" : "Faces: \(facesForRender.count)"
+                    self.statusText = "\(self.renderPipeline.rawValue) • \(faceText)"
+                }
             }
         }
     }

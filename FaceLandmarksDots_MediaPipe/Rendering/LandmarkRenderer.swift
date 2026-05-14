@@ -11,6 +11,11 @@ private struct FeatureRenderStyle {
 final class LandmarkRenderer {
     private let context = CIContext(options: [.useSoftwareRenderer: false])
     private var smoothedSkinColor = UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+    private var activeSkinSamplePoints: [CGPoint] = []
+    // PERF TUNE (easy revert): reduce skin-color sampling frequency.
+    private var renderFrameCounter: Int = 0
+    private var cachedSampledSkinColor = UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+    private let skinSampleIntervalFrames: Int = 4
 
     func render(pixelBuffer: CVPixelBuffer,
                 orientation: CGImagePropertyOrientation,
@@ -57,7 +62,10 @@ final class LandmarkRenderer {
                       showFeatureLines: Bool,
                       showFullMesh: Bool,
                       in cg: CGContext) {
+        renderFrameCounter &+= 1
+        activeSkinSamplePoints.removeAll(keepingCapacity: true)
         let box = convertBoundingBox(face.boundingBox, imageSize: imageSize)
+        let unifiedSkinColor = stableSkinColor(around: box, sourceImage: sourceImage)
 
         if showBoundingBox {
             cg.setStrokeColor(UIColor.systemYellow.withAlphaComponent(0.9).cgColor)
@@ -78,12 +86,65 @@ final class LandmarkRenderer {
                                           samplesPerSegment: style.subdivisions)
             cachedPoints[feature.kind] = points
         }
+        let faceAxisAngle = axisAngleFromMedianLine(cachedPoints: cachedPoints)
+        let horizontalToFaceAxis = faceAxisAngle - (.pi * 0.5)
 
-        if let outer = cachedPoints[.outerLips], let inner = cachedPoints[.innerLips] {
-            drawLipMask(outer: outer, inner: inner, sourceImage: sourceImage, in: cg)
+        var foreheadMouthOuter: [CGPoint]?
+        var foreheadMouthInner: [CGPoint]?
+
+        let lipsPoints = (cachedPoints[.outerLips] ?? []) + (cachedPoints[.innerLips] ?? [])
+        concealFeatureRegion(points: lipsPoints,
+                             skinColor: unifiedSkinColor,
+                             expandX: 2,
+                             expandY: 1.7,
+                             centerSolidRadius: 0.56,
+                             forcedAngle: horizontalToFaceAxis,
+                             in: cg)
+        if let outer = cachedPoints[.outerLips], let inner = cachedPoints[.innerLips],
+           let mouthCenter = center(of: outer) {
+            let coverOuter = outer.map { point in
+                CGPoint(x: mouthCenter.x + (point.x - mouthCenter.x) * 1.14,
+                        y: mouthCenter.y + (point.y - mouthCenter.y) * 1.12)
+            }
+            foreheadMouthOuter = coverOuter
+            foreheadMouthInner = inner
+        }
+
+        concealFacialFeatures(cachedPoints: cachedPoints,
+                              skinColor: unifiedSkinColor,
+                              faceAxisAngle: faceAxisAngle,
+                              in: cg)
+        if let outer = foreheadMouthOuter, let inner = foreheadMouthInner {
+            let bobbing = sin(CGFloat(CFAbsoluteTimeGetCurrent()) * 3.2) * (box.height * 0.03)
+            drawMouthOnForehead(outer: outer,
+                                inner: inner,
+                                faceBox: box,
+                                imageSize: imageSize,
+                                sourceImage: sourceImage,
+                                verticalOffset: bobbing,
+                                in: cg)
+        }
+        if let leftEye = cachedPoints[.leftEye], let rightEye = cachedPoints[.rightEye] {
+            let foreheadY = box.minY + box.height * 0.14
+            drawFeatureOnForehead(sourcePoints: leftEye,
+                                  targetCenter: CGPoint(x: box.minX + box.width * 0.38, y: foreheadY),
+                                  scaleX: 1.45,
+                                  scaleY: 1.45,
+                                  sourceImage: sourceImage,
+                                  imageSize: imageSize,
+                                  in: cg)
+            drawFeatureOnForehead(sourcePoints: rightEye,
+                                  targetCenter: CGPoint(x: box.minX + box.width * 0.62, y: foreheadY),
+                                  scaleX: 1.45,
+                                  scaleY: 1.45,
+                                  sourceImage: sourceImage,
+                                  imageSize: imageSize,
+                                  in: cg)
         }
 
         drawBlush(face: face, imageSize: imageSize, cachedPoints: cachedPoints, in: cg)
+
+        drawSkinSampleMarkers(in: cg)
 
         for feature in face.features {
             if feature.kind == .outerLips || feature.kind == .innerLips {
@@ -129,139 +190,201 @@ final class LandmarkRenderer {
         }
     }
 
-    /// This is the main reason for the new engine.
-    /// Lip region = outer lip contour minus inner mouth contour from the dense MediaPipe mesh.
-    /// No bounding box, no oval, no rectangle cosplaying as anatomy.
-    private func drawLipMask(outer: [CGPoint], inner: [CGPoint], sourceImage: CGImage, in cg: CGContext) {
-        guard outer.count > 3, inner.count > 3 else { return }
-        guard let mouthCenter = center(of: outer) else { return }
+    private func concealFacialFeatures(cachedPoints: [LandmarkFeatureKind: [CGPoint]],
+                                       skinColor: UIColor,
+                                       faceAxisAngle: CGFloat,
+                                       in cg: CGContext) {
+        let horizontalToFaceAxis = faceAxisAngle - (.pi * 0.5)
+        // One unified mask per side: eye + eyebrow together.
+        let leftEyeBrow = (cachedPoints[.leftEye] ?? []) + (cachedPoints[.leftEyebrow] ?? [])
+        let rightEyeBrow = (cachedPoints[.rightEye] ?? []) + (cachedPoints[.rightEyebrow] ?? [])
+        concealFeatureRegion(points: leftEyeBrow,
+                             skinColor: skinColor,
+                             expandX: 1.64,
+                             expandY: 1.92,
+                             centerYOffsetRatio: -0.12,
+                             forcedAngle: horizontalToFaceAxis,
+                             in: cg)
+        concealFeatureRegion(points: rightEyeBrow,
+                             skinColor: skinColor,
+                             expandX: 1.64,
+                             expandY: 1.92,
+                             centerYOffsetRatio: -0.12,
+                             forcedAngle: horizontalToFaceAxis,
+                             in: cg)
+        // Nose (combine nose + crest)
+        let nosePoints = (cachedPoints[.nose] ?? []) + (cachedPoints[.noseCrest] ?? [])
+        concealFeatureRegion(points: nosePoints,
+                             skinColor: skinColor,
+                             expandX: 0.62,
+                             expandY: 5.20,
+                             centerYOffsetRatio: -0.24,
+                             forcedAngle: faceAxisAngle + (.pi * 0.5),
+                             in: cg)
+    }
 
-        let expandedOuter = outer.map { point in
-            CGPoint(x: mouthCenter.x + (point.x - mouthCenter.x) * 1.14,
-                    y: mouthCenter.y + (point.y - mouthCenter.y) * 1.12)
-        }
-        let coreOuter = outer.map { point in
-            CGPoint(x: mouthCenter.x + (point.x - mouthCenter.x) * 1.10,
-                    y: mouthCenter.y + (point.y - mouthCenter.y) * 1.10)
-        }
-        let lipPath = closedSmoothPath(from: expandedOuter)
-        let corePath = closedSmoothPath(from: coreOuter)
+    private func concealFeatureRegion(points: [CGPoint],
+                                      skinColor: UIColor,
+                                      expandX: CGFloat,
+                                      expandY: CGFloat,
+                                      centerYOffsetRatio: CGFloat = 0.0,
+                                      centerSolidRadius: CGFloat = 0.40,
+                                      forcedAngle: CGFloat? = nil,
+                                      in cg: CGContext) {
+        guard points.count > 2 else { return }
+        guard let c = center(of: points) else { return }
+        let b = bounds(of: points)
+        guard b.width > 2, b.height > 2 else { return }
 
-        let lipBounds = bounds(of: expandedOuter)
-        var locations: [CGFloat] = []
-        locations.reserveCapacity(151)
-        for index in 0...100 {
-            locations.append(CGFloat(index) / 100.0)
+        let centerY = c.y + b.height * centerYOffsetRatio
+        let drawCenter = CGPoint(x: c.x, y: centerY)
+        let rect = CGRect(x: c.x - (b.width * expandX * 0.5),
+                          y: centerY - (b.height * expandY * 0.5),
+                          width: b.width * expandX,
+                          height: b.height * expandY)
+        let path = UIBezierPath(ovalIn: rect)
+        let rotationAngle = forcedAngle ?? dominantAxisAngle(for: points)
+        if abs(rotationAngle) > 0.0001 {
+            let transform = CGAffineTransform(translationX: drawCenter.x, y: drawCenter.y)
+                .rotated(by: rotationAngle)
+                .translatedBy(x: -drawCenter.x, y: -drawCenter.y)
+            path.apply(transform)
         }
-        // Add 50 extra stops in the mid transition zone for smoother blending.
-        for index in 0..<50 {
-            let t = CGFloat(index) / 49.0
-            locations.append(0.35 + (0.45 * t))
-        }
-        locations.sort()
 
-        cg.saveGState()
-        cg.setBlendMode(.normal)
-        cg.addPath(lipPath.cgPath)
-        cg.clip()
+        drawSoftRadialGradient(in: cg,
+                               clipPath: path,
+                               baseColor: skinColor,
+                               centerSolidRadius: centerSolidRadius,
+                               fadeEndRadius: 1.12,
+                               gradientWidthRatio: 1.0,
+                               gradientHeightRatio: 1.0,
+                               gradientCenter: CGPoint(x: 0.5, y: 0.5))
+    }
 
-        let imageRect = CGRect(x: 0, y: 0, width: sourceImage.width, height: sourceImage.height)
-        let sampleRect = lipBounds.insetBy(dx: -lipBounds.width * 0.18,
-                                           dy: -lipBounds.height * 0.24).intersection(imageRect).integral
-        if sampleRect.width > 1, sampleRect.height > 1 {
-            let blurRadius = max(12, max(lipBounds.width, lipBounds.height) * 0.20)
-            let blurred = CIImage(cgImage: sourceImage)
-                .cropped(to: sampleRect)
-                .clampedToExtent()
-                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
-                .cropped(to: sampleRect)
-            if let blurredCG = context.createCGImage(blurred, from: sampleRect) {
-                cg.draw(blurredCG, in: sampleRect)
+    private func dominantAxisAngle(for points: [CGPoint]) -> CGFloat {
+        guard points.count > 1 else { return 0 }
+
+        // Find the farthest pair to estimate the dominant orientation of this feature.
+        var bestI = 0
+        var bestJ = 1
+        var maxDistanceSquared: CGFloat = -1
+        for i in 0..<(points.count - 1) {
+            for j in (i + 1)..<points.count {
+                let dx = points[j].x - points[i].x
+                let dy = points[j].y - points[i].y
+                let d2 = dx * dx + dy * dy
+                if d2 > maxDistanceSquared {
+                    maxDistanceSquared = d2
+                    bestI = i
+                    bestJ = j
+                }
             }
         }
 
-        // Hard core fill so the mouth cavity disappears completely.
-        let sampledSkin = stableSkinColor(around: lipBounds, sourceImage: sourceImage)
-        let skinColor = sampledSkin.cgColor
+        let start = points[bestI]
+        let end = points[bestJ]
+        return atan2(end.y - start.y, end.x - start.x)
+    }
+
+    private func axisAngleFromMedianLine(cachedPoints: [LandmarkFeatureKind: [CGPoint]]) -> CGFloat {
+        if let median = cachedPoints[.medianLine], let first = median.first, let last = median.last {
+            let angle = atan2(last.y - first.y, last.x - first.x)
+            if angle.isFinite { return angle }
+        }
+        return .pi * 0.5
+    }
+
+    private func drawSoftRadialGradient(in cg: CGContext,
+                                        clipPath: UIBezierPath,
+                                        baseColor: UIColor,
+                                        centerSolidRadius: CGFloat,
+                                        fadeEndRadius: CGFloat,
+                                        gradientWidthRatio: CGFloat,
+                                        gradientHeightRatio: CGFloat,
+                                        gradientCenter: CGPoint) {
+        let clampedCenter = min(max(centerSolidRadius, 0.0), 0.95)
+        let clampedFade = max(fadeEndRadius, clampedCenter + 0.01)
+        let bounds = clipPath.bounds
+        let center = CGPoint(x: bounds.minX + bounds.width * gradientCenter.x,
+                             y: bounds.minY + bounds.height * gradientCenter.y)
+        let effectiveFade = min(clampedFade, 1.0)
+        let clampedWidthRatio = max(gradientWidthRatio, 0.01)
+        let clampedHeightRatio = max(gradientHeightRatio, 0.01)
+        let radiusX = max(bounds.width * 0.5 * clampedWidthRatio * effectiveFade, 1.0)
+        let radiusY = max(bounds.height * 0.5 * clampedHeightRatio * effectiveFade, 1.0)
+
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        baseColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let centerColor = UIColor(red: r, green: g, blue: b, alpha: 1.0).cgColor
+        let edgeColor = UIColor(red: r, green: g, blue: b, alpha: 0.0).cgColor
+        let solidStop = min(max(clampedCenter / effectiveFade, 0.0), 0.98)
+
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                        colors: [centerColor, centerColor, edgeColor] as CFArray,
+                                        locations: [0.0, solidStop, 1.0]) else {
+            return
+        }
+
         cg.saveGState()
-        cg.addPath(corePath.cgPath)
-        cg.clip()
-        cg.setFillColor(skinColor)
-        cg.fill(lipBounds)
-        cg.restoreGState()
-
-        var sr: CGFloat = 0
-        var sg: CGFloat = 0
-        var sb: CGFloat = 0
-        var sa: CGFloat = 0
-        sampledSkin.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
-
-        var colors: [CGColor] = []
-        colors.reserveCapacity(locations.count)
-        for t in locations {
-            let alpha = pow(1 - t, 1.65)
-            colors.append(UIColor(red: sr, green: sg, blue: sb, alpha: alpha).cgColor)
-        }
-
-        // Ring blend: smoothly fade to clear near the outside for seamless integration.
-        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                     colors: colors as CFArray,
-                                     locations: locations) {
-            let center = CGPoint(x: lipBounds.midX, y: lipBounds.midY)
-            let radius = max(lipBounds.width, lipBounds.height) * 0.62
-            cg.drawRadialGradient(gradient,
-                                  startCenter: center,
-                                  startRadius: 0,
-                                  endCenter: center,
-                                  endRadius: radius,
-                                  options: [])
-        }
-
+        // Solid center follows the real shape by scaling the same path toward its center.
+        var solidTransform = CGAffineTransform(translationX: center.x, y: center.y)
+            .scaledBy(x: clampedCenter, y: clampedCenter)
+            .translatedBy(x: -center.x, y: -center.y)
+        let solidPath = UIBezierPath(cgPath: clipPath.cgPath.copy(using: &solidTransform) ?? clipPath.cgPath)
+        cg.setFillColor(centerColor)
+        cg.addPath(solidPath.cgPath)
+        cg.fillPath()
+        cg.translateBy(x: center.x, y: center.y)
+        cg.scaleBy(x: radiusX, y: radiusY)
+        cg.drawRadialGradient(gradient,
+                              startCenter: .zero,
+                              startRadius: 0,
+                              endCenter: .zero,
+                              endRadius: 1.0,
+                              options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
         cg.restoreGState()
     }
 
-    private func sampledSkinColor(around mouthBounds: CGRect, sourceImage: CGImage) -> UIColor {
+    private func sampledSkinColor(around faceBounds: CGRect, sourceImage: CGImage) -> UIColor {
         let imageRect = CGRect(x: 0, y: 0, width: sourceImage.width, height: sourceImage.height)
-        let strips = [
-            CGRect(x: mouthBounds.minX - mouthBounds.width * 0.45,
-                   y: mouthBounds.minY + mouthBounds.height * 0.12,
-                   width: mouthBounds.width * 0.30,
-                   height: mouthBounds.height * 0.76),
-            CGRect(x: mouthBounds.maxX + mouthBounds.width * 0.15,
-                   y: mouthBounds.minY + mouthBounds.height * 0.12,
-                   width: mouthBounds.width * 0.30,
-                   height: mouthBounds.height * 0.76),
-            CGRect(x: mouthBounds.minX + mouthBounds.width * 0.20,
-                   y: mouthBounds.maxY + mouthBounds.height * 0.12,
-                   width: mouthBounds.width * 0.60,
-                   height: mouthBounds.height * 0.34)
-        ]
-
-        var sumR: CGFloat = 0
-        var sumG: CGFloat = 0
-        var sumB: CGFloat = 0
-        var count: CGFloat = 0
-        for strip in strips {
-            let rect = strip.intersection(imageRect).integral
-            guard rect.width > 1, rect.height > 1 else { continue }
-            guard let color = averageColor(in: rect, sourceImage: sourceImage) else { continue }
-            var r: CGFloat = 0
-            var g: CGFloat = 0
-            var b: CGFloat = 0
-            var a: CGFloat = 0
-            color.getRed(&r, green: &g, blue: &b, alpha: &a)
-            sumR += r
-            sumG += g
-            sumB += b
-            count += 1
+        // Forehead-center sampling zone:
+        // Move lower than hairline and keep a compact central patch for stable skin tone.
+        let sampleRect = CGRect(x: faceBounds.midX - faceBounds.width * 0.07,
+                                y: faceBounds.minY + faceBounds.height * 0.18,
+                                width: faceBounds.width * 0.14,
+                                height: faceBounds.height * 0.09)
+            .intersection(imageRect)
+            .integral
+        guard sampleRect.width > 1, sampleRect.height > 1 else {
+            return UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
         }
+        activeSkinSamplePoints.append(CGPoint(x: sampleRect.midX, y: sampleRect.midY))
+        return averageColor(in: sampleRect, sourceImage: sourceImage)
+            ?? UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+    }
 
-        guard count > 0 else { return UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0) }
-        return UIColor(red: sumR / count, green: sumG / count, blue: sumB / count, alpha: 1.0)
+    private func drawSkinSampleMarkers(in cg: CGContext) {
+        guard !activeSkinSamplePoints.isEmpty else { return }
+        cg.saveGState()
+        for point in activeSkinSamplePoints {
+            cg.setFillColor(UIColor.systemYellow.withAlphaComponent(0.95).cgColor)
+            cg.fillEllipse(in: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8))
+            cg.setStrokeColor(UIColor.black.withAlphaComponent(0.9).cgColor)
+            cg.setLineWidth(1.5)
+            cg.strokeEllipse(in: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8))
+        }
+        cg.restoreGState()
     }
 
     private func stableSkinColor(around mouthBounds: CGRect, sourceImage: CGImage) -> UIColor {
-        let sampled = sampledSkinColor(around: mouthBounds, sourceImage: sourceImage)
+        let shouldResample = (renderFrameCounter % max(skinSampleIntervalFrames, 1)) == 0
+        if shouldResample {
+            cachedSampledSkinColor = normalizedMaskSkinColor(sampledSkinColor(around: mouthBounds, sourceImage: sourceImage))
+        }
+        let sampled = cachedSampledSkinColor
 
         var sr: CGFloat = 0
         var sg: CGFloat = 0
@@ -287,9 +410,44 @@ final class LandmarkRenderer {
         let ng = pg + (sg - pg) * alpha
         let nb = pb + (sb - pb) * alpha
 
-        let result = UIColor(red: nr, green: ng, blue: nb, alpha: 1.0)
+        let result = normalizedMaskSkinColor(UIColor(red: nr, green: ng, blue: nb, alpha: 1.0))
         smoothedSkinColor = result
         return result
+    }
+
+    /// Keeps mask color in a safe brightness band so bad samples do not turn masks nearly black/white.
+    private func normalizedMaskSkinColor(_ color: UIColor) -> UIColor {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+
+        // Relative luminance in sRGB space.
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let minL: CGFloat = 0.44
+        let maxL: CGFloat = 0.78
+
+        var outR = r
+        var outG = g
+        var outB = b
+        if luminance < minL {
+            let gain = minL / max(luminance, 0.001)
+            outR = min(outR * gain, 1.0)
+            outG = min(outG * gain, 1.0)
+            outB = min(outB * gain, 1.0)
+        } else if luminance > maxL {
+            let gain = maxL / luminance
+            outR *= gain
+            outG *= gain
+            outB *= gain
+        }
+
+        // Keep channels in a natural skin-like range to avoid gray/black flicker.
+        outR = clamp(outR, 0.34, 0.98)
+        outG = clamp(outG, 0.28, 0.90)
+        outB = clamp(outB, 0.22, 0.82)
+        return UIColor(red: outR, green: outG, blue: outB, alpha: 1.0)
     }
 
     private func clamp(_ value: CGFloat, _ minValue: CGFloat, _ maxValue: CGFloat) -> CGFloat {
@@ -424,14 +582,16 @@ final class LandmarkRenderer {
                                      faceBox: CGRect,
                                      imageSize: CGSize,
                                      sourceImage: CGImage,
+                                     verticalOffset: CGFloat = 0,
                                      in cg: CGContext) {
         guard outer.count > 3 else { return }
         guard let mouthCenter = center(of: outer) else { return }
 
-        let foreheadCenter = CGPoint(x: faceBox.midX, y: faceBox.minY + faceBox.height * 0.24)
+        let foreheadCenter = CGPoint(x: faceBox.midX,
+                                     y: faceBox.minY + faceBox.height * 0.24 + verticalOffset)
         let translation = CGPoint(x: foreheadCenter.x - mouthCenter.x,
                                   y: foreheadCenter.y - mouthCenter.y)
-        let scale: CGFloat = 0.94
+        let scale: CGFloat = 1.0
 
         let translatedOuter = outer.map { point in
             CGPoint(x: foreheadCenter.x + (point.x - mouthCenter.x) * scale,
@@ -465,6 +625,36 @@ final class LandmarkRenderer {
                                   options: [])
         }
 
+        cg.restoreGState()
+    }
+
+    private func drawFeatureOnForehead(sourcePoints: [CGPoint],
+                                       targetCenter: CGPoint,
+                                       scaleX: CGFloat,
+                                       scaleY: CGFloat,
+                                       sourceImage: CGImage,
+                                       imageSize: CGSize,
+                                       in cg: CGContext) {
+        guard sourcePoints.count > 3 else { return }
+        guard let sourceCenter = center(of: sourcePoints) else { return }
+
+        let transformed = sourcePoints.map { point in
+            CGPoint(x: targetCenter.x + (point.x - sourceCenter.x) * scaleX,
+                    y: targetCenter.y + (point.y - sourceCenter.y) * scaleY)
+        }
+        let clipPath = closedSmoothPath(from: transformed)
+        let translation = CGPoint(x: targetCenter.x - sourceCenter.x,
+                                  y: targetCenter.y - sourceCenter.y)
+        let drawRect = CGRect(x: translation.x,
+                              y: translation.y,
+                              width: imageSize.width,
+                              height: imageSize.height)
+
+        cg.saveGState()
+        cg.addPath(clipPath.cgPath)
+        cg.clip()
+        cg.setAlpha(0.95)
+        cg.draw(sourceImage, in: drawRect)
         cg.restoreGState()
     }
 

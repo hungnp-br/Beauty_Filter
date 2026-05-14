@@ -11,7 +11,9 @@ struct ContentView: View {
                         Image(decorative: image, scale: 1.0)
                             .resizable()
                             .scaledToFill()
-                            .scaleEffect(x: -1, y: 1, anchor: .center)
+                            .scaleEffect(x: -1,
+                                         y: viewModel.renderPipeline == .gpuExperiment ? -1 : 1,
+                                         anchor: .center)
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .clipped()
                     } else {
@@ -41,6 +43,13 @@ struct ContentView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)
             }
+
+            Picker("Pipeline", selection: $viewModel.renderPipeline) {
+                ForEach(RenderPipelineCase.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
 
             HStack(spacing: 12) {
                 Toggle("Bounding box", isOn: $viewModel.showBoundingBox)

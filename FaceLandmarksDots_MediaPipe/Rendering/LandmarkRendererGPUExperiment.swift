@@ -1,0 +1,453 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+import UIKit
+
+/// Separate experimental renderer that uses a CI compositing pipeline.
+/// Kept isolated from `LandmarkRenderer` so CPU path stays unchanged.
+final class LandmarkRendererGPUExperiment {
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var smoothedSkinColor = UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+
+    func render(pixelBuffer: CVPixelBuffer,
+                orientation: CGImagePropertyOrientation,
+                faces: [FaceLandmarkResult],
+                dotSize: CGFloat,
+                showBoundingBox: Bool,
+                showFeatureLines: Bool,
+                showFullMesh: Bool) -> CGImage? {
+        _ = dotSize
+        _ = showBoundingBox
+        _ = showFeatureLines
+        _ = showFullMesh
+
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
+        let normalizedBase = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x,
+                                                                         y: -oriented.extent.origin.y))
+        let extent = CGRect(origin: .zero, size: oriented.extent.integral.size)
+
+        var output = normalizedBase
+        for face in faces {
+            output = applyFaceEffects(to: output, face: face, extent: extent)
+        }
+
+        return ciContext.createCGImage(output, from: extent)
+    }
+
+    private func applyFaceEffects(to image: CIImage,
+                                  face: FaceLandmarkResult,
+                                  extent: CGRect) -> CIImage {
+        let faceBox = convertBoundingBox(face.boundingBox, imageSize: extent.size)
+        let cached = makeFeatureMap(face: face, imageSize: extent.size)
+        let faceAxisAngle = axisAngleFromMedianLine(cachedPoints: cached)
+        let horizontalToFaceAxis = faceAxisAngle - (.pi * 0.5)
+        let skin = stableSkinColor(around: faceBox, in: image)
+
+        var out = image
+
+        // Same conceal logic family as CPU path.
+        let lips = (cached[.outerLips] ?? []) + (cached[.innerLips] ?? [])
+        out = applyConceal(on: out,
+                           points: lips,
+                           skinColor: skin,
+                           expandX: 1.6,
+                           expandY: 1.4
+                           ,
+                           centerYOffsetRatio: 0,
+                           centerSolidRadius: 0.56,
+                           forcedAngle: horizontalToFaceAxis,
+                           fadeEndRadius: 1.12,
+                           extent: extent)
+
+        let leftEyeBrow = (cached[.leftEye] ?? []) + (cached[.leftEyebrow] ?? [])
+        out = applyConceal(on: out,
+                           points: leftEyeBrow,
+                           skinColor: skin,
+                           expandX: 1.64,
+                           expandY: 1.92,
+                           centerYOffsetRatio: -0.12,
+                           centerSolidRadius: 0.40,
+                           forcedAngle: horizontalToFaceAxis,
+                           fadeEndRadius: 1.12,
+                           extent: extent)
+
+        let rightEyeBrow = (cached[.rightEye] ?? []) + (cached[.rightEyebrow] ?? [])
+        out = applyConceal(on: out,
+                           points: rightEyeBrow,
+                           skinColor: skin,
+                           expandX: 1.64,
+                           expandY: 1.92,
+                           centerYOffsetRatio: -0.12,
+                           centerSolidRadius: 0.40,
+                           forcedAngle: horizontalToFaceAxis,
+                           fadeEndRadius: 1.12,
+                           extent: extent)
+
+        let nose = (cached[.nose] ?? []) + (cached[.noseCrest] ?? [])
+        out = applyConceal(on: out,
+                           points: nose,
+                           skinColor: skin,
+                           expandX: 1.1,
+                           expandY: 2.2,
+                           centerYOffsetRatio: -0.24,
+                           centerSolidRadius: 0.40,
+                           forcedAngle: faceAxisAngle + (.pi * 0.5),
+                           fadeEndRadius: 0.78,
+                           extent: extent)
+
+        // Forehead mouth piece (on top).
+        if let outer = cached[.outerLips],
+           let inner = cached[.innerLips],
+           let mouthCenter = center(of: outer) {
+            let scaledOuter = outer.map { p in
+                CGPoint(x: mouthCenter.x + (p.x - mouthCenter.x) * 1.14,
+                        y: mouthCenter.y + (p.y - mouthCenter.y) * 1.12)
+            }
+            let bobbing = sin(CGFloat(CFAbsoluteTimeGetCurrent()) * 3.2) * (faceBox.height * 0.03)
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: image,
+                                      sourcePoints: scaledOuter,
+                                      targetCenter: CGPoint(x: faceBox.midX, y: faceBox.minY + faceBox.height * 0.24 + bobbing),
+                                      scaleX: 1.0,
+                                      scaleY: 1.0,
+                                      softenRadius: 0)
+            _ = inner
+        }
+
+        // Two eye pieces on forehead (on top).
+        if let leftEye = cached[.leftEye], let rightEye = cached[.rightEye] {
+            let foreheadY = faceBox.minY + faceBox.height * 0.14
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: image,
+                                      sourcePoints: leftEye,
+                                      targetCenter: CGPoint(x: faceBox.minX + faceBox.width * 0.38, y: foreheadY),
+                                      scaleX: 1.45,
+                                      scaleY: 1.45,
+                                      softenRadius: 0)
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: image,
+                                      sourcePoints: rightEye,
+                                      targetCenter: CGPoint(x: faceBox.minX + faceBox.width * 0.62, y: foreheadY),
+                                      scaleX: 1.45,
+                                      scaleY: 1.45,
+                                      softenRadius: 0)
+        }
+
+        return out
+    }
+
+    private func applyConceal(on image: CIImage,
+                              points: [CGPoint],
+                              skinColor: UIColor,
+                              expandX: CGFloat,
+                              expandY: CGFloat,
+                              centerYOffsetRatio: CGFloat,
+                              centerSolidRadius: CGFloat,
+                              forcedAngle: CGFloat?,
+                              fadeEndRadius: CGFloat,
+                              extent: CGRect) -> CIImage {
+        guard points.count > 2 else { return image }
+        guard let c = center(of: points) else { return image }
+        let b = bounds(of: points)
+        guard b.width > 2, b.height > 2 else { return image }
+
+        let centerY = c.y + b.height * centerYOffsetRatio
+        let drawCenter = CGPoint(x: c.x, y: centerY)
+        let rect = CGRect(x: c.x - (b.width * expandX * 0.5),
+                          y: centerY - (b.height * expandY * 0.5),
+                          width: b.width * expandX,
+                          height: b.height * expandY)
+
+        let path = UIBezierPath(ovalIn: rect)
+        let angle = forcedAngle ?? dominantAxisAngle(for: points)
+        if abs(angle) > 0.0001 {
+            let transform = CGAffineTransform(translationX: drawCenter.x, y: drawCenter.y)
+                .rotated(by: angle)
+                .translatedBy(x: -drawCenter.x, y: -drawCenter.y)
+            path.apply(transform)
+        }
+
+        // Keep no-clip for outer fade, but keep a shaped solid core.
+        let coreTransform = CGAffineTransform(translationX: drawCenter.x, y: drawCenter.y)
+            .scaledBy(x: centerSolidRadius, y: centerSolidRadius)
+            .translatedBy(x: -drawCenter.x, y: -drawCenter.y)
+        let corePath = UIBezierPath(cgPath: path.cgPath)
+        corePath.apply(coreTransform)
+        let coreMask = maskImage(from: corePath, extent: extent)
+
+        let radius = max(rect.width, rect.height) * 0.5 * fadeEndRadius
+        let solidRadius = max(radius * centerSolidRadius, 1)
+        let core = ciColor(from: skinColor, alpha: 1.0)
+        let transparent = ciColor(from: skinColor, alpha: 0.0)
+
+        guard let radial = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(cgPoint: drawCenter),
+            "inputRadius0": solidRadius,
+            "inputRadius1": radius,
+            "inputColor0": core,
+            "inputColor1": transparent
+        ])?.outputImage else {
+            return image
+        }
+
+        var base = image
+        if let coreMask {
+            let coreLayer = CIImage(color: core).cropped(to: extent)
+            if let coreBlended = CIFilter(name: "CIBlendWithMask", parameters: [
+                kCIInputImageKey: coreLayer,
+                kCIInputBackgroundImageKey: base,
+                kCIInputMaskImageKey: coreMask
+            ])?.outputImage {
+                base = coreBlended
+            }
+        }
+
+        let concealLayer = radial.cropped(to: extent)
+        return concealLayer.composited(over: base)
+    }
+
+    private func applyForeheadCutout(on image: CIImage,
+                                     sourceBase: CIImage,
+                                     sourcePoints: [CGPoint],
+                                     targetCenter: CGPoint,
+                                     scaleX: CGFloat,
+                                     scaleY: CGFloat,
+                                     softenRadius: CGFloat) -> CIImage {
+        guard sourcePoints.count > 3 else { return image }
+        guard let sourceCenter = center(of: sourcePoints) else { return image }
+
+        let transformed = sourcePoints.map { p in
+            CGPoint(x: targetCenter.x + (p.x - sourceCenter.x) * scaleX,
+                    y: targetCenter.y + (p.y - sourceCenter.y) * scaleY)
+        }
+        let path = closedSmoothPath(from: transformed)
+        guard let mask = maskImage(from: path, extent: image.extent) else { return image }
+
+        let dx = targetCenter.x - sourceCenter.x
+        let dy = targetCenter.y - sourceCenter.y
+        let translatedSource = sourceBase.transformed(by: .init(translationX: dx, y: dy))
+
+        guard var out = CIFilter(name: "CIBlendWithMask", parameters: [
+            kCIInputImageKey: translatedSource,
+            kCIInputBackgroundImageKey: image,
+            kCIInputMaskImageKey: mask
+        ])?.outputImage else {
+            return image
+        }
+
+        if softenRadius > 1,
+           let soft = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(cgPoint: targetCenter),
+            "inputRadius0": 0,
+            "inputRadius1": softenRadius,
+            "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.20),
+            "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: 0.0)
+           ])?.outputImage?.cropped(to: image.extent) {
+            out = soft.composited(over: out)
+        }
+
+        return out
+    }
+
+    private func stableSkinColor(around faceBounds: CGRect, in image: CIImage) -> UIColor {
+        let extent = image.extent
+        let sampleRect = CGRect(x: faceBounds.midX - faceBounds.width * 0.07,
+                                y: faceBounds.minY + faceBounds.height * 0.18,
+                                width: faceBounds.width * 0.14,
+                                height: faceBounds.height * 0.09)
+            .intersection(extent)
+            .integral
+
+        guard sampleRect.width > 1, sampleRect.height > 1 else { return smoothedSkinColor }
+        guard let sampled = averageColor(in: sampleRect, image: image) else { return smoothedSkinColor }
+
+        var sr: CGFloat = 0
+        var sg: CGFloat = 0
+        var sb: CGFloat = 0
+        var sa: CGFloat = 0
+        sampled.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
+
+        var pr: CGFloat = 0
+        var pg: CGFloat = 0
+        var pb: CGFloat = 0
+        var pa: CGFloat = 0
+        smoothedSkinColor.getRed(&pr, green: &pg, blue: &pb, alpha: &pa)
+
+        let maxStep: CGFloat = 0.03
+        sr = clamp(sr, pr - maxStep, pr + maxStep)
+        sg = clamp(sg, pg - maxStep, pg + maxStep)
+        sb = clamp(sb, pb - maxStep, pb + maxStep)
+
+        let alpha: CGFloat = 0.14
+        var nr = pr + (sr - pr) * alpha
+        var ng = pg + (sg - pg) * alpha
+        var nb = pb + (sb - pb) * alpha
+
+        let luminance = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+        let minL: CGFloat = 0.44
+        let maxL: CGFloat = 0.78
+        if luminance < minL {
+            let gain = minL / max(luminance, 0.001)
+            nr = min(nr * gain, 1.0)
+            ng = min(ng * gain, 1.0)
+            nb = min(nb * gain, 1.0)
+        } else if luminance > maxL {
+            let gain = maxL / luminance
+            nr *= gain
+            ng *= gain
+            nb *= gain
+        }
+
+        nr = clamp(nr, 0.34, 0.98)
+        ng = clamp(ng, 0.28, 0.90)
+        nb = clamp(nb, 0.22, 0.82)
+
+        let result = UIColor(red: nr, green: ng, blue: nb, alpha: 1)
+        smoothedSkinColor = result
+        return result
+    }
+
+    private func averageColor(in rect: CGRect, image: CIImage) -> UIColor? {
+        guard let areaAvg = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: image,
+            kCIInputExtentKey: CIVector(cgRect: rect)
+        ])?.outputImage else {
+            return nil
+        }
+
+        var pixel = [UInt8](repeating: 0, count: 4)
+        ciContext.render(areaAvg,
+                         toBitmap: &pixel,
+                         rowBytes: 4,
+                         bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                         format: .RGBA8,
+                         colorSpace: CGColorSpaceCreateDeviceRGB())
+
+        return UIColor(red: CGFloat(pixel[0]) / 255.0,
+                       green: CGFloat(pixel[1]) / 255.0,
+                       blue: CGFloat(pixel[2]) / 255.0,
+                       alpha: 1.0)
+    }
+
+    private func makeFeatureMap(face: FaceLandmarkResult,
+                                imageSize: CGSize) -> [LandmarkFeatureKind: [CGPoint]] {
+        var map: [LandmarkFeatureKind: [CGPoint]] = [:]
+        for feature in face.features {
+            let points = feature.points.map { convert($0, faceBox: face.boundingBox, imageSize: imageSize) }
+            map[feature.kind] = points
+        }
+        return map
+    }
+
+    private func convert(_ point: CGPoint, faceBox: CGRect, imageSize: CGSize) -> CGPoint {
+        let x = (faceBox.origin.x + point.x * faceBox.width) * imageSize.width
+        let y = (faceBox.origin.y + point.y * faceBox.height) * imageSize.height
+        return CGPoint(x: x, y: y)
+    }
+
+    private func convertBoundingBox(_ boundingBox: CGRect, imageSize: CGSize) -> CGRect {
+        CGRect(x: boundingBox.origin.x * imageSize.width,
+               y: boundingBox.origin.y * imageSize.height,
+               width: boundingBox.width * imageSize.width,
+               height: boundingBox.height * imageSize.height)
+    }
+
+    private func center(of points: [CGPoint]) -> CGPoint? {
+        guard !points.isEmpty else { return nil }
+        let sum = points.reduce(CGPoint.zero) { p, c in CGPoint(x: p.x + c.x, y: p.y + c.y) }
+        let n = CGFloat(points.count)
+        return CGPoint(x: sum.x / n, y: sum.y / n)
+    }
+
+    private func bounds(of points: [CGPoint]) -> CGRect {
+        let minX = points.map(\.x).min() ?? 0
+        let maxX = points.map(\.x).max() ?? 0
+        let minY = points.map(\.y).min() ?? 0
+        let maxY = points.map(\.y).max() ?? 0
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    private func dominantAxisAngle(for points: [CGPoint]) -> CGFloat {
+        guard points.count > 1 else { return 0 }
+        var bestI = 0
+        var bestJ = 1
+        var maxDistanceSquared: CGFloat = -1
+        for i in 0..<(points.count - 1) {
+            for j in (i + 1)..<points.count {
+                let dx = points[j].x - points[i].x
+                let dy = points[j].y - points[i].y
+                let d2 = dx * dx + dy * dy
+                if d2 > maxDistanceSquared {
+                    maxDistanceSquared = d2
+                    bestI = i
+                    bestJ = j
+                }
+            }
+        }
+        let a = points[bestI]
+        let b = points[bestJ]
+        return atan2(b.y - a.y, b.x - a.x)
+    }
+
+    private func axisAngleFromMedianLine(cachedPoints: [LandmarkFeatureKind: [CGPoint]]) -> CGFloat {
+        if let median = cachedPoints[.medianLine], let first = median.first, let last = median.last {
+            let angle = atan2(last.y - first.y, last.x - first.x)
+            if angle.isFinite { return angle }
+        }
+        return .pi * 0.5
+    }
+
+    private func closedSmoothPath(from points: [CGPoint]) -> UIBezierPath {
+        let path = UIBezierPath()
+        guard points.count > 2 else { return path }
+        path.move(to: points[0])
+        for index in 1...points.count {
+            let previous = points[(index - 1) % points.count]
+            let current = points[index % points.count]
+            let mid = CGPoint(x: (previous.x + current.x) * 0.5,
+                              y: (previous.y + current.y) * 0.5)
+            path.addQuadCurve(to: mid, controlPoint: previous)
+        }
+        path.close()
+        return path
+    }
+
+    private func maskImage(from path: UIBezierPath, extent: CGRect) -> CIImage? {
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let width = Int(extent.width)
+        let height = Int(extent.height)
+        guard width > 0, height > 0 else { return nil }
+
+        guard let ctx = CGContext(data: nil,
+                                  width: width,
+                                  height: height,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: width,
+                                  space: colorSpace,
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            return nil
+        }
+
+        ctx.setFillColor(UIColor.black.cgColor)
+        ctx.fill(extent)
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.addPath(path.cgPath)
+        ctx.fillPath()
+
+        guard let cgMask = ctx.makeImage() else { return nil }
+        return CIImage(cgImage: cgMask).cropped(to: extent)
+    }
+
+    private func ciColor(from color: UIColor, alpha: CGFloat) -> CIColor {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return CIColor(red: r, green: g, blue: b, alpha: alpha)
+    }
+
+    private func clamp(_ value: CGFloat, _ minValue: CGFloat, _ maxValue: CGFloat) -> CGFloat {
+        min(max(value, minValue), maxValue)
+    }
+}
