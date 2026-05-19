@@ -22,11 +22,6 @@
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>We need camera access to detect face mesh landmarks and render them on the live preview.</string>
-    <key>UIApplicationSceneManifest</key>
-    <dict>
-        <key>UIApplicationSupportsMultipleScenes</key>
-        <false/>
-    </dict>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>
