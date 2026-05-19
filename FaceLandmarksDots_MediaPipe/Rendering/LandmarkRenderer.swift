@@ -216,8 +216,8 @@ final class LandmarkRenderer {
         let nosePoints = (cachedPoints[.nose] ?? []) + (cachedPoints[.noseCrest] ?? [])
         concealFeatureRegion(points: nosePoints,
                              skinColor: skinColor,
-                             expandX: 0.62,
-                             expandY: 5.20,
+                             expandX: 0.88,
+                             expandY: 4.10,
                              centerYOffsetRatio: -0.24,
                              forcedAngle: faceAxisAngle + (.pi * 0.5),
                              in: cg)
@@ -353,7 +353,7 @@ final class LandmarkRenderer {
         // Forehead-center sampling zone:
         // Move lower than hairline and keep a compact central patch for stable skin tone.
         let sampleRect = CGRect(x: faceBounds.midX - faceBounds.width * 0.07,
-                                y: faceBounds.minY + faceBounds.height * 0.18,
+                                y: faceBounds.minY + faceBounds.height * 0.12,
                                 width: faceBounds.width * 0.14,
                                 height: faceBounds.height * 0.09)
             .intersection(imageRect)

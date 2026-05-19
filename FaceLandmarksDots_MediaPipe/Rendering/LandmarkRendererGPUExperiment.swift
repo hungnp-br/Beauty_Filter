@@ -8,6 +8,34 @@ import UIKit
 final class LandmarkRendererGPUExperiment {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var smoothedSkinColor = UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+    private var renderFrameCounter: Int = 0
+    private var cachedSampledSkinColor = UIColor(red: 0.90, green: 0.76, blue: 0.68, alpha: 1.0)
+    private let skinSampleIntervalFrames: Int = 8
+    private var foreheadMouthStartTime: CFTimeInterval?
+    private var foreheadLeftEyeStartTime: CFTimeInterval?
+    private var foreheadRightEyeStartTime: CFTimeInterval?
+    private var foreheadLeftBrowStartTime: CFTimeInterval?
+    private var foreheadRightBrowStartTime: CFTimeInterval?
+    private var foreheadNoseStartTime: CFTimeInterval?
+
+    private var latestAdvanceToken: Int = 0
+    private var handledAdvanceToken: Int = 0
+    private var latestGameStartToken: Int = 0
+    private var handledGameStartToken: Int = 0
+    private var isGameStarted: Bool = false
+    private var showStaticFacePartsMode: Bool = false
+    private var activeStaticZoomGroup: Int = 0
+    private var staticZoomGroupStartTime: CFTimeInterval?
+    private var frozenStaticZoomScales: [CGFloat] = Array(repeating: 0.35, count: 4)
+
+    private var activeFallingPart: Int = 0
+
+    private var frozenMouthY: CGFloat?
+    private var frozenLeftEyeY: CGFloat?
+    private var frozenRightEyeY: CGFloat?
+    private var frozenLeftBrowY: CGFloat?
+    private var frozenRightBrowY: CGFloat?
+    private var frozenNoseY: CGFloat?
 
     func render(pixelBuffer: CVPixelBuffer,
                 orientation: CGImagePropertyOrientation,
@@ -15,16 +43,49 @@ final class LandmarkRendererGPUExperiment {
                 dotSize: CGFloat,
                 showBoundingBox: Bool,
                 showFeatureLines: Bool,
-                showFullMesh: Bool) -> CGImage? {
+                showFullMesh: Bool,
+                gameStarted: Bool,
+                gameStartToken: Int,
+                showStaticFaceParts: Bool = false,
+                advanceToken: Int = 0) -> CGImage? {
         _ = dotSize
         _ = showBoundingBox
         _ = showFeatureLines
         _ = showFullMesh
 
+        latestAdvanceToken = advanceToken
+        latestGameStartToken = gameStartToken
+        isGameStarted = gameStarted
+        showStaticFacePartsMode = showStaticFaceParts
+
+        if latestGameStartToken != handledGameStartToken {
+            handledGameStartToken = latestGameStartToken
+            handledAdvanceToken = latestAdvanceToken
+            activeFallingPart = 0
+            foreheadMouthStartTime = nil
+            foreheadLeftEyeStartTime = nil
+            foreheadRightEyeStartTime = nil
+            foreheadLeftBrowStartTime = nil
+            foreheadRightBrowStartTime = nil
+            foreheadNoseStartTime = nil
+            frozenMouthY = nil
+            frozenLeftEyeY = nil
+            frozenRightEyeY = nil
+            frozenLeftBrowY = nil
+            frozenRightBrowY = nil
+            frozenNoseY = nil
+
+            activeStaticZoomGroup = 0
+            staticZoomGroupStartTime = nil
+            frozenStaticZoomScales = Array(repeating: 0.42, count: 4)
+        }
+
+
         let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
         let normalizedBase = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.origin.x,
                                                                          y: -oriented.extent.origin.y))
         let extent = CGRect(origin: .zero, size: oriented.extent.integral.size)
+
 
         var output = normalizedBase
         for face in faces {
@@ -37,6 +98,7 @@ final class LandmarkRendererGPUExperiment {
     private func applyFaceEffects(to image: CIImage,
                                   face: FaceLandmarkResult,
                                   extent: CGRect) -> CIImage {
+        renderFrameCounter &+= 1
         let faceBox = convertBoundingBox(face.boundingBox, imageSize: extent.size)
         let cached = makeFeatureMap(face: face, imageSize: extent.size)
         let faceAxisAngle = axisAngleFromMedianLine(cachedPoints: cached)
@@ -50,11 +112,10 @@ final class LandmarkRendererGPUExperiment {
         out = applyConceal(on: out,
                            points: lips,
                            skinColor: skin,
-                           expandX: 1.6,
-                           expandY: 1.4
-                           ,
+                           expandX: 1.3,
+                           expandY: 1.3,
                            centerYOffsetRatio: 0,
-                           centerSolidRadius: 0.56,
+                           centerSolidRadius: 0.72,
                            forcedAngle: horizontalToFaceAxis,
                            fadeEndRadius: 1.12,
                            extent: extent)
@@ -87,7 +148,7 @@ final class LandmarkRendererGPUExperiment {
         out = applyConceal(on: out,
                            points: nose,
                            skinColor: skin,
-                           expandX: 1.1,
+                           expandX: 1.5,
                            expandY: 2.2,
                            centerYOffsetRatio: -0.24,
                            centerSolidRadius: 0.40,
@@ -95,42 +156,1471 @@ final class LandmarkRendererGPUExperiment {
                            fadeEndRadius: 0.78,
                            extent: extent)
 
-        // Forehead mouth piece (on top).
+        if showStaticFacePartsMode {
+            return applyStaticDropPartsOnFace(on: out,
+                                              sourceBase: image,
+                                              cached: cached,
+                                              faceBox: faceBox)
+        }
+
+        guard isGameStarted else {
+            return out
+        }
+
+        // Forehead pieces fall in sequence:
+        // mouth -> left eye -> right eye -> left eyebrow -> right eyebrow -> nose.
+        let now = CFAbsoluteTimeGetCurrent()
+        if foreheadMouthStartTime == nil { foreheadMouthStartTime = now }
+
+        let manualAdvanceRequested = latestAdvanceToken != handledAdvanceToken
+        var advanceConsumed = false
+        if manualAdvanceRequested {
+            print("[DROP][GPU] pending token=\(latestAdvanceToken) handled=\(handledAdvanceToken) stage=\(activeFallingPart)")
+        }
+
+        // Ensure next part always starts once previous part is frozen.
+        if frozenMouthY != nil, foreheadLeftEyeStartTime == nil { foreheadLeftEyeStartTime = now - 0.8 }
+        if frozenLeftEyeY != nil, foreheadRightEyeStartTime == nil { foreheadRightEyeStartTime = now - 0.8 }
+        if frozenRightEyeY != nil, foreheadLeftBrowStartTime == nil { foreheadLeftBrowStartTime = now - 0.8 }
+        if frozenLeftBrowY != nil, foreheadRightBrowStartTime == nil { foreheadRightBrowStartTime = now - 0.8 }
+        if frozenRightBrowY != nil, foreheadNoseStartTime == nil { foreheadNoseStartTime = now - 0.8 }
+
+        let offscreenY = extent.maxY + faceBox.height * 0.20
+        let mouthSpeed = faceBox.height * 0.55
+        let eyeSpeed = faceBox.height * 0.50
+        let browSpeed = faceBox.height * 0.48
+        let noseSpeed = faceBox.height * 0.46
+
+        var currentMouthY: CGFloat?
+        var currentLeftEyeY: CGFloat?
+        var currentRightEyeY: CGFloat?
+        var currentLeftBrowY: CGFloat?
+        var currentRightBrowY: CGFloat?
+        var currentNoseY: CGFloat?
+
+        var mouthOffscreen = false
         if let outer = cached[.outerLips],
            let inner = cached[.innerLips],
            let mouthCenter = center(of: outer) {
             let scaledOuter = outer.map { p in
-                CGPoint(x: mouthCenter.x + (p.x - mouthCenter.x) * 1.14,
+                CGPoint(x: mouthCenter.x + (p.x - mouthCenter.x) * 1.10,
                         y: mouthCenter.y + (p.y - mouthCenter.y) * 1.12)
             }
-            let bobbing = sin(CGFloat(CFAbsoluteTimeGetCurrent()) * 3.2) * (faceBox.height * 0.03)
-            out = applyForeheadCutout(on: out,
-                                      sourceBase: image,
-                                      sourcePoints: scaledOuter,
-                                      targetCenter: CGPoint(x: faceBox.midX, y: faceBox.minY + faceBox.height * 0.24 + bobbing),
-                                      scaleX: 1.0,
-                                      scaleY: 1.0,
-                                      softenRadius: 0)
+            let mouthStartY = extent.minY - faceBox.height * 0.45
+            let mouthY = mouthStartY + CGFloat(now - (foreheadMouthStartTime ?? now)) * mouthSpeed
+            currentMouthY = mouthY
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 0 && frozenMouthY == nil {
+                frozenMouthY = (mouthY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 1
+                if foreheadLeftEyeStartTime == nil { foreheadLeftEyeStartTime = now - 0.8 }
+                advanceConsumed = true
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                print("[DROP][GPU] consume token=\(latestAdvanceToken) stage=\(activeFallingPart)")
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawMouthY = (frozenMouthY != nil) ? (faceBox.midY + (frozenMouthY ?? 0) * faceBox.height) : mouthY
+            mouthOffscreen = (frozenMouthY == nil) ? (mouthY > offscreenY) : true
+            if drawMouthY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: scaledOuter,
+                                          targetCenter: CGPoint(x: faceBox.midX, y: drawMouthY),
+                                          scaleX: 1.0,
+                                          scaleY: 1.0,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.012,
+                                          radialMask: false,
+                                          useSmoothPath: true)
+            }
             _ = inner
         }
 
-        // Two eye pieces on forehead (on top).
-        if let leftEye = cached[.leftEye], let rightEye = cached[.rightEye] {
-            let foreheadY = faceBox.minY + faceBox.height * 0.14
+        var leftEyeOffscreen = false
+        var rightEyeOffscreen = false
+        if let leftEye = cached[.leftEye], let rightEye = cached[.rightEye],
+           let leftEyeCenter = center(of: leftEye),
+           let rightEyeCenter = center(of: rightEye) {
+            let eyeStartY = extent.minY - faceBox.height * 0.42
+
+            if activeFallingPart >= 1, foreheadLeftEyeStartTime == nil {
+                foreheadLeftEyeStartTime = now - 0.8
+            }
+
+            let leftY: CGFloat
+            if let leftStart = foreheadLeftEyeStartTime {
+                leftY = eyeStartY + CGFloat(now - leftStart) * eyeSpeed
+                currentLeftEyeY = leftY
+                leftEyeOffscreen = leftY > offscreenY
+            } else {
+                leftY = eyeStartY
+                currentLeftEyeY = leftY
+            }
+
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 1 && frozenLeftEyeY == nil && foreheadLeftEyeStartTime != nil {
+                frozenLeftEyeY = (leftY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 2
+                if foreheadRightEyeStartTime == nil { foreheadRightEyeStartTime = now - 0.8 }
+                advanceConsumed = true
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawLeftEyeY = (frozenLeftEyeY != nil) ? (faceBox.midY + (frozenLeftEyeY ?? 0) * faceBox.height) : leftY
+            leftEyeOffscreen = (frozenLeftEyeY == nil) ? leftEyeOffscreen : true
+
+            if drawLeftEyeY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: leftEye,
+                                          targetCenter: CGPoint(x: leftEyeCenter.x, y: drawLeftEyeY),
+                                          scaleX: 1.45,
+                                          scaleY: 1.45,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.012)
+            }
+
+            if activeFallingPart >= 2, foreheadRightEyeStartTime == nil {
+                foreheadRightEyeStartTime = now - 0.8
+            }
+
+            let rightY: CGFloat
+            if let rightStart = foreheadRightEyeStartTime {
+                rightY = eyeStartY + CGFloat(now - rightStart) * eyeSpeed
+                currentRightEyeY = rightY
+                rightEyeOffscreen = rightY > offscreenY
+            } else {
+                rightY = eyeStartY
+                currentRightEyeY = rightY
+            }
+
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 2 && frozenRightEyeY == nil && foreheadRightEyeStartTime != nil {
+                frozenRightEyeY = (rightY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 3
+                if foreheadLeftBrowStartTime == nil { foreheadLeftBrowStartTime = now - 0.8 }
+                advanceConsumed = true
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawRightEyeY = (frozenRightEyeY != nil) ? (faceBox.midY + (frozenRightEyeY ?? 0) * faceBox.height) : rightY
+            rightEyeOffscreen = (frozenRightEyeY == nil) ? rightEyeOffscreen : true
+
+            if drawRightEyeY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: rightEye,
+                                          targetCenter: CGPoint(x: rightEyeCenter.x, y: drawRightEyeY),
+                                          scaleX: 1.45,
+                                          scaleY: 1.45,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.012)
+            }
+        }
+
+        var leftBrowOffscreen = false
+        var rightBrowOffscreen = false
+        if let leftBrow = cached[.leftEyebrow], let rightBrow = cached[.rightEyebrow],
+           let leftBrowCenter = center(of: leftBrow),
+           let rightBrowCenter = center(of: rightBrow) {
+            let browStartY = extent.minY - faceBox.height * 0.40
+
+            if activeFallingPart >= 3, foreheadLeftBrowStartTime == nil {
+                foreheadLeftBrowStartTime = now - 0.8
+            }
+
+            let leftBrowY: CGFloat
+            if let leftBrowStart = foreheadLeftBrowStartTime {
+                leftBrowY = browStartY + CGFloat(now - leftBrowStart) * browSpeed
+                currentLeftBrowY = leftBrowY
+                leftBrowOffscreen = leftBrowY > offscreenY
+            } else {
+                leftBrowY = browStartY
+                currentLeftBrowY = leftBrowY
+            }
+
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 3 && frozenLeftBrowY == nil && foreheadLeftBrowStartTime != nil {
+                frozenLeftBrowY = (leftBrowY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 4
+                if foreheadRightBrowStartTime == nil { foreheadRightBrowStartTime = now - 0.8 }
+                advanceConsumed = true
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawLeftBrowY = (frozenLeftBrowY != nil) ? (faceBox.midY + (frozenLeftBrowY ?? 0) * faceBox.height) : leftBrowY
+            leftBrowOffscreen = (frozenLeftBrowY == nil) ? leftBrowOffscreen : true
+
+            if drawLeftBrowY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: leftBrow,
+                                          targetCenter: CGPoint(x: leftBrowCenter.x, y: drawLeftBrowY),
+                                          scaleX: 1.0,
+                                          scaleY: 1.0,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.012)
+            }
+
+            if activeFallingPart >= 4, foreheadRightBrowStartTime == nil {
+                foreheadRightBrowStartTime = now - 0.8
+            }
+
+            let rightBrowY: CGFloat
+            if let rightBrowStart = foreheadRightBrowStartTime {
+                rightBrowY = browStartY + CGFloat(now - rightBrowStart) * browSpeed
+                currentRightBrowY = rightBrowY
+                rightBrowOffscreen = rightBrowY > offscreenY
+            } else {
+                rightBrowY = browStartY
+                currentRightBrowY = rightBrowY
+            }
+
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 4 && frozenRightBrowY == nil && foreheadRightBrowStartTime != nil {
+                frozenRightBrowY = (rightBrowY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 5
+                if foreheadNoseStartTime == nil { foreheadNoseStartTime = now - 0.8 }
+                advanceConsumed = true
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawRightBrowY = (frozenRightBrowY != nil) ? (faceBox.midY + (frozenRightBrowY ?? 0) * faceBox.height) : rightBrowY
+            rightBrowOffscreen = (frozenRightBrowY == nil) ? rightBrowOffscreen : true
+
+            if drawRightBrowY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: rightBrow,
+                                          targetCenter: CGPoint(x: rightBrowCenter.x, y: drawRightBrowY),
+                                          scaleX: 1.0,
+                                          scaleY: 1.0,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.012)
+            }
+        }
+
+        let noseCrestPoints = cached[.noseCrest] ?? []
+        let noseRegionPoints = cached[.nose] ?? []
+        let noseShapePoints = convexHull(of: noseCrestPoints + noseRegionPoints)
+        if let noseCenter = center(of: noseShapePoints), !noseShapePoints.isEmpty {
+            let noseStartY = extent.minY - faceBox.height * 0.44
+
+            if activeFallingPart >= 5, foreheadNoseStartTime == nil {
+                foreheadNoseStartTime = now - 0.8
+            }
+
+            let noseY: CGFloat
+            if let noseStart = foreheadNoseStartTime {
+                noseY = noseStartY + CGFloat(now - noseStart) * noseSpeed
+                currentNoseY = noseY
+            } else {
+                noseY = noseStartY
+                currentNoseY = noseY
+            }
+
+            if manualAdvanceRequested && !advanceConsumed && activeFallingPart == 5 && frozenNoseY == nil && foreheadNoseStartTime != nil {
+                frozenNoseY = (noseY - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 6
+                advanceConsumed = true
+                handledAdvanceToken = latestAdvanceToken
+            }
+            let drawNoseY = (frozenNoseY != nil) ? (faceBox.midY + (frozenNoseY ?? 0) * faceBox.height) : noseY
+
+            if drawNoseY <= offscreenY {
+                out = applyForeheadCutout(on: out,
+                                          sourceBase: image,
+                                          sourcePoints: noseShapePoints,
+                                          targetCenter: CGPoint(x: noseCenter.x, y: drawNoseY),
+                                          scaleX: 1.15,
+                                          scaleY: 1.15,
+                                          softenRadius: 0,
+                                          edgeFeather: faceBox.width * 0.014,
+                                          radialMask: true,
+                                          useSmoothPath: true)
+            }
+        }
+
+        if manualAdvanceRequested && !advanceConsumed {
+            switch activeFallingPart {
+            case 0 where frozenMouthY == nil:
+                let y = currentMouthY ?? (extent.minY - faceBox.height * 0.45)
+                frozenMouthY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 1
+                if foreheadLeftEyeStartTime == nil { foreheadLeftEyeStartTime = now - 0.8 }
+            case 1 where frozenLeftEyeY == nil:
+                let y = currentLeftEyeY ?? (extent.minY - faceBox.height * 0.42)
+                frozenLeftEyeY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 2
+                if foreheadRightEyeStartTime == nil { foreheadRightEyeStartTime = now - 0.8 }
+            case 2 where frozenRightEyeY == nil:
+                let y = currentRightEyeY ?? (extent.minY - faceBox.height * 0.42)
+                frozenRightEyeY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 3
+                if foreheadLeftBrowStartTime == nil { foreheadLeftBrowStartTime = now - 0.8 }
+            case 3 where frozenLeftBrowY == nil:
+                let y = currentLeftBrowY ?? (extent.minY - faceBox.height * 0.40)
+                frozenLeftBrowY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 4
+                if foreheadRightBrowStartTime == nil { foreheadRightBrowStartTime = now - 0.8 }
+            case 4 where frozenRightBrowY == nil:
+                let y = currentRightBrowY ?? (extent.minY - faceBox.height * 0.40)
+                frozenRightBrowY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 5
+                if foreheadNoseStartTime == nil { foreheadNoseStartTime = now - 0.8 }
+            case 5 where frozenNoseY == nil:
+                let y = currentNoseY ?? (extent.minY - faceBox.height * 0.44)
+                frozenNoseY = (y - faceBox.midY) / max(faceBox.height, 1)
+                activeFallingPart = 6
+            default:
+                break
+            }
+            handledAdvanceToken = latestAdvanceToken
+        }
+
+        return out
+    }
+
+    private func applyStaticDropPartsOnFace(on image: CIImage,
+                                            sourceBase: CIImage,
+                                            cached: [LandmarkFeatureKind: [CGPoint]],
+                                            faceBox: CGRect) -> CIImage {
+        var out = image
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if staticZoomGroupStartTime == nil {
+            staticZoomGroupStartTime = now
+        }
+
+        let minScale: CGFloat = 0.42
+        let maxScale: CGFloat = 1.55
+        let period: CFTimeInterval = 1.1
+        let elapsed = now - (staticZoomGroupStartTime ?? now)
+        let phase = CGFloat((elapsed.truncatingRemainder(dividingBy: period)) / period)
+        let wave = 0.5 - 0.5 * cos(phase * 2 * .pi)
+        let activeScale = minScale + wave * (maxScale - minScale)
+
+        if latestAdvanceToken != handledAdvanceToken {
+            if activeStaticZoomGroup < frozenStaticZoomScales.count {
+                frozenStaticZoomScales[activeStaticZoomGroup] = activeScale
+                activeStaticZoomGroup = min(activeStaticZoomGroup + 1, frozenStaticZoomScales.count)
+                staticZoomGroupStartTime = now
+            }
+            handledAdvanceToken = latestAdvanceToken
+        }
+
+        func scaleForGroup(_ groupIndex: Int) -> CGFloat {
+            if groupIndex < activeStaticZoomGroup {
+                return frozenStaticZoomScales[groupIndex]
+            }
+            if groupIndex == activeStaticZoomGroup {
+                return activeScale
+            }
+            return minScale
+        }
+
+        let browScale = scaleForGroup(0)
+        let eyeScale = scaleForGroup(1)
+        let noseScale = scaleForGroup(2)
+        let mouthScale = scaleForGroup(3)
+
+        let leftBrow = cached[.leftEyebrow] ?? []
+        let rightBrow = cached[.rightEyebrow] ?? []
+        if let leftBrowCenter = center(of: leftBrow),
+           let rightBrowCenter = center(of: rightBrow),
+           !leftBrow.isEmpty, !rightBrow.isEmpty {
+            let browPairCenter = CGPoint(x: (leftBrowCenter.x + rightBrowCenter.x) * 0.5,
+                                         y: (leftBrowCenter.y + rightBrowCenter.y) * 0.5)
+            let browSpreadBoost: CGFloat = 1.35
+            let browPairScale = browScale * browSpreadBoost
+            let shiftedLeftBrowCenter = CGPoint(x: browPairCenter.x + (leftBrowCenter.x - browPairCenter.x) * browPairScale,
+                                                y: browPairCenter.y + (leftBrowCenter.y - browPairCenter.y) * browPairScale)
+            let shiftedRightBrowCenter = CGPoint(x: browPairCenter.x + (rightBrowCenter.x - browPairCenter.x) * browPairScale,
+                                                 y: browPairCenter.y + (rightBrowCenter.y - browPairCenter.y) * browPairScale)
+
             out = applyForeheadCutout(on: out,
-                                      sourceBase: image,
+                                      sourceBase: sourceBase,
+                                      sourcePoints: leftBrow,
+                                      targetCenter: shiftedLeftBrowCenter,
+                                      scaleX: 1.5 * browScale,
+                                      scaleY: 1.5 * browScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.012,
+                                      radialMask: false,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: sourceBase,
+                                      sourcePoints: rightBrow,
+                                      targetCenter: shiftedRightBrowCenter,
+                                      scaleX: 1.5 * browScale,
+                                      scaleY: 1.5 * browScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.012,
+                                      radialMask: false,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
+        }
+
+        let leftEye = cached[.leftEye] ?? []
+        let rightEye = cached[.rightEye] ?? []
+        if let leftEyeCenter = center(of: leftEye),
+           let rightEyeCenter = center(of: rightEye),
+           !leftEye.isEmpty, !rightEye.isEmpty {
+            let eyePairCenter = CGPoint(x: (leftEyeCenter.x + rightEyeCenter.x) * 0.5,
+                                        y: (leftEyeCenter.y + rightEyeCenter.y) * 0.5)
+            let eyeSpreadBoost: CGFloat = 1.28
+            let eyePairScale = eyeScale * eyeSpreadBoost
+            let shiftedLeftEyeCenter = CGPoint(x: eyePairCenter.x + (leftEyeCenter.x - eyePairCenter.x) * eyePairScale,
+                                               y: eyePairCenter.y + (leftEyeCenter.y - eyePairCenter.y) * eyePairScale)
+            let shiftedRightEyeCenter = CGPoint(x: eyePairCenter.x + (rightEyeCenter.x - eyePairCenter.x) * eyePairScale,
+                                                y: eyePairCenter.y + (rightEyeCenter.y - eyePairCenter.y) * eyePairScale)
+
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: sourceBase,
                                       sourcePoints: leftEye,
-                                      targetCenter: CGPoint(x: faceBox.minX + faceBox.width * 0.38, y: foreheadY),
-                                      scaleX: 1.45,
-                                      scaleY: 1.45,
-                                      softenRadius: 0)
+                                      targetCenter: shiftedLeftEyeCenter,
+                                      scaleX: 2.175 * eyeScale,
+                                      scaleY: 2.175 * eyeScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.012,
+                                      radialMask: false,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
             out = applyForeheadCutout(on: out,
-                                      sourceBase: image,
+                                      sourceBase: sourceBase,
                                       sourcePoints: rightEye,
-                                      targetCenter: CGPoint(x: faceBox.minX + faceBox.width * 0.62, y: foreheadY),
-                                      scaleX: 1.45,
-                                      scaleY: 1.45,
-                                      softenRadius: 0)
+                                      targetCenter: shiftedRightEyeCenter,
+                                      scaleX: 2.175 * eyeScale,
+                                      scaleY: 2.175 * eyeScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.012,
+                                      radialMask: false,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
+        }
+
+        let noseShapePoints = convexHull(of: (cached[.noseCrest] ?? []) + (cached[.nose] ?? []))
+        if let noseCenter = center(of: noseShapePoints), !noseShapePoints.isEmpty {
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: sourceBase,
+                                      sourcePoints: noseShapePoints,
+                                      targetCenter: noseCenter,
+                                      scaleX: 1.725 * noseScale,
+                                      scaleY: 1.725 * noseScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.014,
+                                      radialMask: true,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
+        }
+
+        let lipsOuter = cached[.outerLips] ?? []
+        if let mouthCenter = center(of: lipsOuter), !lipsOuter.isEmpty {
+            let scaledOuter = lipsOuter.map { p in
+                CGPoint(x: mouthCenter.x + (p.x - mouthCenter.x) * 1.10,
+                        y: mouthCenter.y + (p.y - mouthCenter.y) * 1.12)
+            }
+            out = applyForeheadCutout(on: out,
+                                      sourceBase: sourceBase,
+                                      sourcePoints: scaledOuter,
+                                      targetCenter: mouthCenter,
+                                      scaleX: 1.5 * mouthScale,
+                                      scaleY: 1.5 * mouthScale,
+                                      softenRadius: 0,
+                                      edgeFeather: faceBox.width * 0.012,
+                                      radialMask: false,
+                                      useSmoothPath: true,
+                                      scaleSourceContent: true)
         }
 
         return out
@@ -212,7 +1702,11 @@ final class LandmarkRendererGPUExperiment {
                                      targetCenter: CGPoint,
                                      scaleX: CGFloat,
                                      scaleY: CGFloat,
-                                     softenRadius: CGFloat) -> CIImage {
+                                     softenRadius: CGFloat,
+                                     edgeFeather: CGFloat = 0,
+                                     radialMask: Bool = false,
+                                     useSmoothPath: Bool = true,
+                                     scaleSourceContent: Bool = false) -> CIImage {
         guard sourcePoints.count > 3 else { return image }
         guard let sourceCenter = center(of: sourcePoints) else { return image }
 
@@ -220,12 +1714,55 @@ final class LandmarkRendererGPUExperiment {
             CGPoint(x: targetCenter.x + (p.x - sourceCenter.x) * scaleX,
                     y: targetCenter.y + (p.y - sourceCenter.y) * scaleY)
         }
-        let path = closedSmoothPath(from: transformed)
-        guard let mask = maskImage(from: path, extent: image.extent) else { return image }
+        let path = useSmoothPath ? closedSmoothPath(from: transformed) : closedPolygonPath(from: transformed)
+        guard let rawMask = maskImage(from: path, extent: image.extent) else { return image }
+        var mask: CIImage
+        if edgeFeather > 0,
+           let feathered = CIFilter(name: "CIGaussianBlur", parameters: [
+            kCIInputImageKey: rawMask,
+            kCIInputRadiusKey: edgeFeather
+           ])?.outputImage?.cropped(to: image.extent) {
+            mask = feathered
+        } else {
+            mask = rawMask
+        }
+
+        if radialMask {
+            let maxRadius = transformed.reduce(CGFloat.zero) { acc, p in
+                let dx = p.x - targetCenter.x
+                let dy = p.y - targetCenter.y
+                return max(acc, sqrt(dx * dx + dy * dy))
+            }
+            if maxRadius > 1,
+               let radial = CIFilter(name: "CIRadialGradient", parameters: [
+                "inputCenter": CIVector(cgPoint: targetCenter),
+                "inputRadius0": maxRadius * 0.35,
+                "inputRadius1": maxRadius,
+                "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
+                "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+               ])?.outputImage?.cropped(to: image.extent),
+               let combined = CIFilter(name: "CIMultiplyCompositing", parameters: [
+                kCIInputImageKey: mask,
+                kCIInputBackgroundImageKey: radial
+               ])?.outputImage?.cropped(to: image.extent) {
+                mask = combined
+            }
+        }
 
         let dx = targetCenter.x - sourceCenter.x
         let dy = targetCenter.y - sourceCenter.y
-        let translatedSource = sourceBase.transformed(by: .init(translationX: dx, y: dy))
+
+        let sourceForCutout: CIImage
+        if scaleSourceContent {
+            let scaleTransform = CGAffineTransform(translationX: sourceCenter.x, y: sourceCenter.y)
+                .scaledBy(x: scaleX, y: scaleY)
+                .translatedBy(x: -sourceCenter.x, y: -sourceCenter.y)
+            sourceForCutout = sourceBase.transformed(by: scaleTransform)
+        } else {
+            sourceForCutout = sourceBase
+        }
+
+        let translatedSource = sourceForCutout.transformed(by: .init(translationX: dx, y: dy))
 
         guard var out = CIFilter(name: "CIBlendWithMask", parameters: [
             kCIInputImageKey: translatedSource,
@@ -252,20 +1789,24 @@ final class LandmarkRendererGPUExperiment {
     private func stableSkinColor(around faceBounds: CGRect, in image: CIImage) -> UIColor {
         let extent = image.extent
         let sampleRect = CGRect(x: faceBounds.midX - faceBounds.width * 0.07,
-                                y: faceBounds.minY + faceBounds.height * 0.18,
+                                y: faceBounds.minY + faceBounds.height * 0.12,
                                 width: faceBounds.width * 0.14,
                                 height: faceBounds.height * 0.09)
             .intersection(extent)
             .integral
 
         guard sampleRect.width > 1, sampleRect.height > 1 else { return smoothedSkinColor }
-        guard let sampled = averageColor(in: sampleRect, image: image) else { return smoothedSkinColor }
+
+        let shouldResample = (renderFrameCounter % max(skinSampleIntervalFrames, 1)) == 0
+        if shouldResample, let sampled = averageColor(in: sampleRect, image: image) {
+            cachedSampledSkinColor = sampled
+        }
 
         var sr: CGFloat = 0
         var sg: CGFloat = 0
         var sb: CGFloat = 0
         var sa: CGFloat = 0
-        sampled.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
+        cachedSampledSkinColor.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
 
         var pr: CGFloat = 0
         var pg: CGFloat = 0
@@ -367,6 +1908,55 @@ final class LandmarkRendererGPUExperiment {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    private func orderedContourPoints(from points: [CGPoint]) -> [CGPoint] {
+        guard points.count > 2, let c = center(of: points) else { return points }
+        return points.sorted { a, b in
+            let aa = atan2(a.y - c.y, a.x - c.x)
+            let bb = atan2(b.y - c.y, b.x - c.x)
+            return aa < bb
+        }
+    }
+
+    private func convexHull(of points: [CGPoint]) -> [CGPoint] {
+        let unique = Array(Set(points.map { "\($0.x),\($0.y)" })).compactMap { key -> CGPoint? in
+            let comps = key.split(separator: ",")
+            guard comps.count == 2,
+                  let x = Double(comps[0]),
+                  let y = Double(comps[1]) else { return nil }
+            return CGPoint(x: CGFloat(x), y: CGFloat(y))
+        }
+        guard unique.count > 2 else { return points }
+
+        let sorted = unique.sorted { a, b in
+            if a.x == b.x { return a.y < b.y }
+            return a.x < b.x
+        }
+
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        }
+
+        var lower: [CGPoint] = []
+        for p in sorted {
+            while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
+                lower.removeLast()
+            }
+            lower.append(p)
+        }
+
+        var upper: [CGPoint] = []
+        for p in sorted.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
+                upper.removeLast()
+            }
+            upper.append(p)
+        }
+
+        lower.removeLast()
+        upper.removeLast()
+        return lower + upper
+    }
+
     private func dominantAxisAngle(for points: [CGPoint]) -> CGFloat {
         guard points.count > 1 else { return 0 }
         var bestI = 0
@@ -407,6 +1997,17 @@ final class LandmarkRendererGPUExperiment {
             let mid = CGPoint(x: (previous.x + current.x) * 0.5,
                               y: (previous.y + current.y) * 0.5)
             path.addQuadCurve(to: mid, controlPoint: previous)
+        }
+        path.close()
+        return path
+    }
+
+    private func closedPolygonPath(from points: [CGPoint]) -> UIBezierPath {
+        let path = UIBezierPath()
+        guard points.count > 2 else { return path }
+        path.move(to: points[0])
+        for i in 1..<points.count {
+            path.addLine(to: points[i])
         }
         path.close()
         return path

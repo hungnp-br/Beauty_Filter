@@ -1,33 +1,69 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var viewModel = CameraViewModel()
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            GeometryReader { proxy in
-                ZStack {
-                    if let image = viewModel.previewImage {
-                        Image(decorative: image, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
-                            .scaleEffect(x: -1,
-                                         y: viewModel.renderPipeline == .gpuExperiment ? -1 : 1,
-                                         anchor: .center)
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                            .clipped()
-                    } else {
-                        Color.black
-                    }
+        GeometryReader { proxy in
+            ZStack {
+                if let image = viewModel.previewImage {
+                    Image(decorative: image, scale: 1.0)
+                        .resizable()
+                        .scaledToFill()
+                        .scaleEffect(x: -1,
+                                     y: (viewModel.renderPipeline == .gpuExperiment || viewModel.renderPipeline == .gpuZoom) ? -1 : 1,
+                                     anchor: .center)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                } else {
+                    Color.black
+                }
+
+                TapCaptureView {
+                    viewModel.requestDropAdvance()
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-            }
-            .ignoresSafeArea()
 
-            controls
+                if !viewModel.hasChosenMode {
+                    VStack(spacing: 12) {
+                        Button {
+                            viewModel.renderPipeline = .gpuExperiment
+                            viewModel.startGame(markModeChosen: true)
+                        } label: {
+                            Text("Start")
+                                .font(.headline)
+                                .padding(.horizontal, 28)
+                                .padding(.vertical, 14)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            viewModel.renderPipeline = .gpuZoom
+                            viewModel.startGame(markModeChosen: true)
+                        } label: {
+                            Text("Zoom")
+                                .font(.headline)
+                                .padding(.horizontal, 28)
+                                .padding(.vertical, 14)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        .onAppear { viewModel.start() }
+        .onAppear {
+            viewModel.renderPipeline = .gpuExperiment
+            viewModel.start()
+            viewModel.startGame()
+        }
         .onDisappear { viewModel.stop() }
     }
 
@@ -96,6 +132,38 @@ struct ContentView: View {
         HStack(spacing: 4) {
             Circle().fill(color).frame(width: 8, height: 8)
             Text(title)
+        }
+    }
+}
+
+private struct TapCaptureView: UIViewRepresentable {
+    let onTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTap: onTap)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        let recognizer = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        recognizer.cancelsTouchesInView = false
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    final class Coordinator: NSObject {
+        private let onTap: () -> Void
+
+        init(onTap: @escaping () -> Void) {
+            self.onTap = onTap
+        }
+
+        @objc func handleTap() {
+            print("[DROP][TAP_CAPTURE] recognizer fired")
+            onTap()
         }
     }
 }

@@ -11,7 +11,15 @@ final class CameraViewModel: NSObject, ObservableObject {
     @Published var showFeatureLines = true
     @Published var showFullMesh = false
     @Published var statusText = "Starting..."
-    @Published var renderPipeline: RenderPipelineCase = .currentCPU
+    @Published var renderPipeline: RenderPipelineCase = .gpuExperiment
+    @Published var isGameStarted = false
+    @Published var hasChosenMode = false
+
+    private var dropAdvanceToken: Int = 0
+    private var gameStartToken: Int = 0
+    private let dropAdvanceTokenLock = NSLock()
+    private var lastBlinkTriggerTime: CFTimeInterval = 0
+    private let blinkTriggerCooldown: CFTimeInterval = 0.45
 
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -56,6 +64,30 @@ final class CameraViewModel: NSObject, ObservableObject {
             self.session.stopRunning()
             self.running = false
         }
+    }
+
+    func requestDropAdvance() {
+        guard isGameStarted else { return }
+        dropAdvanceTokenLock.lock()
+        dropAdvanceToken &+= 1
+        let token = dropAdvanceToken
+        dropAdvanceTokenLock.unlock()
+        print("[DROP][TAP] token=\(token)")
+    }
+
+    func startGame(markModeChosen: Bool = false) {
+        dropAdvanceTokenLock.lock()
+        gameStartToken &+= 1
+        let startToken = gameStartToken
+        dropAdvanceTokenLock.unlock()
+
+        DispatchQueue.main.async {
+            self.isGameStarted = true
+            if markModeChosen {
+                self.hasChosenMode = true
+            }
+        }
+        print("[GAME][START] token=\(startToken)")
     }
 
     private func configureIfNeededAndRun() {
@@ -177,6 +209,18 @@ extension CameraViewModel: AVCaptureVideoDataOutputSampleBufferDelegate {
             guard (now - lastRenderTime) >= minRenderInterval else { return }
             lastRenderTime = now
 
+            if self.isGameStarted,
+               let firstFace = facesForRender.first,
+               self.isBlinkDetected(in: firstFace),
+               (now - self.lastBlinkTriggerTime) > self.blinkTriggerCooldown {
+                self.lastBlinkTriggerTime = now
+                self.dropAdvanceTokenLock.lock()
+                self.dropAdvanceToken &+= 1
+                let token = self.dropAdvanceToken
+                self.dropAdvanceTokenLock.unlock()
+                print("[DROP][BLINK] token=\(token)")
+            }
+
             let rendered: CGImage?
             switch self.renderPipeline {
             case .currentCPU:
@@ -187,14 +231,25 @@ extension CameraViewModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                                            showBoundingBox: self.showBoundingBox,
                                            showFeatureLines: self.showFeatureLines,
                                            showFullMesh: self.showFullMesh)
-            case .gpuExperiment:
+            case .gpuExperiment, .gpuZoom:
+                self.dropAdvanceTokenLock.lock()
+                let tokenForFrame = self.dropAdvanceToken
+                let startTokenForFrame = self.gameStartToken
+                self.dropAdvanceTokenLock.unlock()
+                if tokenForFrame != 0 {
+                    print("[DROP][FRAME->GPU] token=\(tokenForFrame) faces=\(facesForRender.count)")
+                }
                 rendered = gpuExperimentRenderer.render(pixelBuffer: pixelBuffer,
                                                        orientation: renderOrientation,
                                                        faces: facesForRender,
                                                        dotSize: CGFloat(self.dotSize),
                                                        showBoundingBox: self.showBoundingBox,
                                                        showFeatureLines: self.showFeatureLines,
-                                                       showFullMesh: self.showFullMesh)
+                                                       showFullMesh: self.showFullMesh,
+                                                       gameStarted: self.isGameStarted,
+                                                       gameStartToken: startTokenForFrame,
+                                                       showStaticFaceParts: (self.renderPipeline == .gpuZoom),
+                                                       advanceToken: tokenForFrame)
             }
 
             guard let rendered else { return }
@@ -218,5 +273,30 @@ extension CameraViewModel: AVCaptureVideoDataOutputSampleBufferDelegate {
             return Int(pts.seconds * 1000)
         }
         return Int(CFAbsoluteTimeGetCurrent() * 1000)
+    }
+
+    private func isBlinkDetected(in face: FaceLandmarkResult) -> Bool {
+        guard let leftEye = face.features.first(where: { $0.kind == .leftEye })?.points,
+              let rightEye = face.features.first(where: { $0.kind == .rightEye })?.points,
+              !leftEye.isEmpty, !rightEye.isEmpty else {
+            return false
+        }
+
+        func openness(_ points: [CGPoint]) -> CGFloat {
+            guard let minY = points.map(\.y).min(),
+                  let maxY = points.map(\.y).max(),
+                  let minX = points.map(\.x).min(),
+                  let maxX = points.map(\.x).max() else {
+                return 1
+            }
+            let h = maxY - minY
+            let w = max(maxX - minX, 0.0001)
+            return h / w
+        }
+
+        let leftOpen = openness(leftEye)
+        let rightOpen = openness(rightEye)
+        let threshold: CGFloat = 0.12
+        return leftOpen < threshold && rightOpen < threshold
     }
 }
